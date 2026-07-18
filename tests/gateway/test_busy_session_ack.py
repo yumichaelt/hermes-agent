@@ -638,6 +638,30 @@ class TestBusySessionAck:
         assert "10 min" not in content
 
     @pytest.mark.asyncio
+    async def test_adapter_can_suppress_busy_ack_without_dropping_queued_input(self):
+        """Quiet transports may queue a follow-up without an extra status bubble."""
+        runner, sentinel = _make_runner()
+        runner._busy_input_mode = "queue"
+        runner._busy_text_mode = "queue"
+        adapter = _make_adapter()
+        adapter.busy_ack_enabled = False
+
+        event = _make_event(text="follow up")
+        event.message_type = MessageType.PHOTO
+        sk = build_session_key(event.source)
+        agent = MagicMock()
+        runner._running_agents[sk] = agent
+        runner._running_agents_ts[sk] = time.time()
+        runner.adapters[event.source.platform] = adapter
+
+        result = await runner._handle_active_session_busy_message(event, sk)
+
+        assert result is True
+        adapter._send_with_retry.assert_not_called()
+        agent.interrupt.assert_not_called()
+        assert adapter.has_pending_message(sk)
+
+    @pytest.mark.asyncio
     async def test_draining_still_works(self):
         """Draining case should still produce the drain-specific message."""
         runner, sentinel = _make_runner()
