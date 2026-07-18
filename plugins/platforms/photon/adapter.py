@@ -67,6 +67,44 @@ from .auth import load_project_credentials
 
 logger = logging.getLogger(__name__)
 
+
+def _coalesce_split_media_events(
+    first: Dict[str, Any], second: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Combine adjacent Photon caption/media rows into one logical turn."""
+    first_space = first.get("space") or {}
+    second_space = second.get("space") or {}
+    first_sender = first.get("sender") or {}
+    second_sender = second.get("sender") or {}
+    if not first_space.get("id") or first_space.get("id") != second_space.get("id"):
+        return None
+    if not first_sender.get("id") or first_sender.get("id") != second_sender.get("id"):
+        return None
+
+    first_content = first.get("content") or {}
+    second_content = second.get("content") or {}
+    first_type = first_content.get("type")
+    second_type = second_content.get("type")
+    media_types = {"attachment", "voice"}
+    if first_type == "text" and second_type in media_types:
+        ordered = [first_content, second_content]
+    elif first_type == "group" and second_type in media_types:
+        ordered = [
+            item.get("content")
+            for item in first_content.get("items") or []
+            if isinstance(item, dict) and isinstance(item.get("content"), dict)
+        ] + [second_content]
+    else:
+        return None
+
+    merged = dict(second)
+    merged["timestamp"] = first.get("timestamp") or second.get("timestamp")
+    merged["content"] = {
+        "type": "group",
+        "items": [{"content": item} for item in ordered],
+    }
+    return merged
+
 # ---------------------------------------------------------------------------
 # Constants
 
@@ -324,6 +362,9 @@ class PhotonAdapter(BasePlatformAdapter):
         self._inbound_task: Optional[asyncio.Task] = None
         self._sidecar_health_task: Optional[asyncio.Task] = None
         self._inbound_running = False
+        self._pending_inbound_event: Optional[Dict[str, Any]] = None
+        self._pending_inbound_task: Optional[asyncio.Task] = None
+        self._inbound_dispatch_tasks: set[asyncio.Task] = set()
         self._http_client: Optional["httpx.AsyncClient"] = None
         self._sidecar_health_interval = 15.0
         # Lightweight in-memory dedup. The gRPC stream is at-least-once, so we
@@ -472,6 +513,10 @@ class PhotonAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         self._inbound_running = False
+        if self._pending_inbound_task is not None:
+            self._pending_inbound_task.cancel()
+            self._pending_inbound_task = None
+        self._pending_inbound_event = None
         if self._sidecar_health_task is not None:
             task = self._sidecar_health_task
             self._sidecar_health_task = None
@@ -595,10 +640,49 @@ class PhotonAdapter(BasePlatformAdapter):
         msg_id = event.get("messageId")
         if msg_id and self._is_duplicate(msg_id):
             return
+        if self._inbound_running and (event.get("content") or {}).get("type") != "reaction":
+            self._buffer_inbound_event(event)
+            return
         try:
             await self._dispatch_inbound(event)
         except Exception:
             logger.exception("[photon] inbound dispatch failed")
+
+    async def _dispatch_inbound_safely(self, event: Dict[str, Any]) -> None:
+        try:
+            await self._dispatch_inbound(event)
+        except Exception:
+            logger.exception("[photon] inbound dispatch failed")
+
+    def _spawn_inbound_dispatch(self, event: Dict[str, Any]) -> None:
+        task = asyncio.get_running_loop().create_task(self._dispatch_inbound_safely(event))
+        self._inbound_dispatch_tasks.add(task)
+        task.add_done_callback(self._inbound_dispatch_tasks.discard)
+
+    def _buffer_inbound_event(self, event: Dict[str, Any]) -> None:
+        pending = self._pending_inbound_event
+        if pending is not None:
+            merged = _coalesce_split_media_events(pending, event)
+            if merged is not None:
+                event = merged
+            else:
+                self._spawn_inbound_dispatch(pending)
+        if self._pending_inbound_task is not None:
+            self._pending_inbound_task.cancel()
+        self._pending_inbound_event = event
+        self._pending_inbound_task = asyncio.get_running_loop().create_task(
+            self._flush_inbound_event(event)
+        )
+
+    async def _flush_inbound_event(self, event: Dict[str, Any]) -> None:
+        try:
+            await asyncio.sleep(1.5)
+            if self._pending_inbound_event is event:
+                self._pending_inbound_event = None
+                self._pending_inbound_task = None
+                await self._dispatch_inbound_safely(event)
+        except asyncio.CancelledError:
+            return
 
     def _is_duplicate(self, msg_id: str) -> bool:
         now = time.time()

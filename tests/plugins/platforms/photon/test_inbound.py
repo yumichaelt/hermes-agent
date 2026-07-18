@@ -15,7 +15,7 @@ import pytest
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import MessageEvent, MessageType
-from plugins.platforms.photon.adapter import PhotonAdapter
+from plugins.platforms.photon.adapter import PhotonAdapter, _coalesce_split_media_events
 
 
 def _make_adapter(monkeypatch: pytest.MonkeyPatch) -> PhotonAdapter:
@@ -104,13 +104,63 @@ def _attachment_event(
 def _voice_event(
     content: Dict[str, Any], msg_id: str = "spc-msg-voice"
 ) -> Dict[str, Any]:
-    return {
-        "messageId": msg_id,
-        "space": {"id": "+15551234567", "type": "dm", "phone": "+15551234567"},
-        "sender": {"id": "+15551234567"},
-        "content": {"type": "voice", **content},
-        "timestamp": "2026-05-14T19:06:32.000Z",
-    }
+    event = _dm_event("", msg_id)
+    event["content"] = {"type": "voice", **content}
+    return event
+
+
+def test_coalesces_split_caption_and_attachment_into_one_group_event() -> None:
+    text = _dm_event("describe this image", "text-row")
+    attachment = _attachment_event(
+        {"name": "photo.png", "mimeType": "image/png", "data": _PNG_1X1_B64},
+        "attachment-row",
+    )
+
+    merged = _coalesce_split_media_events(text, attachment)
+
+    assert merged is not None
+    assert merged["messageId"] == "attachment-row"
+    assert merged["content"]["type"] == "group"
+    assert [item["content"]["type"] for item in merged["content"]["items"]] == [
+        "text",
+        "attachment",
+    ]
+
+
+def test_does_not_coalesce_split_events_from_different_senders() -> None:
+    text = _dm_event("describe this image", "text-row")
+    attachment = _attachment_event(
+        {"name": "photo.png", "mimeType": "image/png", "data": _PNG_1X1_B64},
+        "attachment-row",
+    )
+    attachment["sender"] = {"id": "different-sender"}
+
+    assert _coalesce_split_media_events(text, attachment) is None
+
+
+@pytest.mark.asyncio
+async def test_live_inbound_buffer_dispatches_caption_and_image_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = _make_adapter(monkeypatch)
+    captured = _capture(adapter, monkeypatch)
+    adapter._inbound_running = True
+    text = _dm_event("describe this image", "text-row")
+    attachment = _attachment_event(
+        {"name": "photo.png", "mimeType": "image/png", "data": _PNG_1X1_B64},
+        "attachment-row",
+    )
+
+    await adapter._on_inbound_line(json.dumps(text))
+    await adapter._on_inbound_line(json.dumps(attachment))
+    task = adapter._pending_inbound_task
+    assert task is not None
+    await task
+
+    assert len(captured) == 1
+    assert captured[0].text == "describe this image"
+    assert captured[0].message_type == MessageType.PHOTO
+    assert len(captured[0].media_urls) == 1
 
 
 @pytest.mark.asyncio
